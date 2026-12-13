@@ -9,3 +9,6 @@ bin/
 plugin.wasm
 **/roborio/
 **/maven/
+
+# Local Graphify index
+graphify-out/
