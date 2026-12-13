@@ -3,7 +3,7 @@ kind: Extension
 metadata:
   id: offload/frc
   name: FRC
-  version: 1.0.0-beta.1
+  version: 1.0.0-beta.2
   description: Build WPILib C++ projects with the project's Gradle wrapper
   license: Apache-2.0
 compatibility: {core: ">=1.0.0 <2.0.0"}
@@ -17,7 +17,8 @@ permissions:
   remoteNetwork: true
   artifactWrite: [dist/frc/]
 environment: &env
-  image: sha256:adb02130c76e8e8c92c5be6f5edd0f6c92ed2d0cd95c7f5e85bd6196cedb5101
+  image: wpilib/roborio-cross-ubuntu@sha256:1057e0b4aca9bfa7aafd4d710c301a19386eb0b77db94288a6d8a51f2d627154
+  env: {GRADLE_USER_HOME: /cache/gradle}
 environments:
   "2026": *env
 sync:

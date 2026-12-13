@@ -30,6 +30,9 @@ fn plan(ctx: &Value) -> Result<Value, String> {
     };
     let mut argv = vec![
         "bash".to_string(),
+        "-ec".into(),
+        r#"mkdir -p /root/wpilib/2026; if [ ! -e /root/wpilib/2026/roborio ]; then ln -s /usr/local /root/wpilib/2026/roborio; fi; exec bash "$@""#.into(),
+        "offload".into(),
         "./gradlew".into(),
         task.into(),
         "--console=plain".into(),

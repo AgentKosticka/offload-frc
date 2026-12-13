@@ -3,5 +3,5 @@ on: [push, pull_request]
 permissions: {contents: read}
 jobs:
   validate:
-    uses: AgentKosticka/Offload/.github/workflows/package-extension.yml@v1.0.0-beta.1
+    uses: AgentKosticka/Offload/.github/workflows/package-extension.yml@v1.0.0-beta.2
     with: {build_wasm: true}

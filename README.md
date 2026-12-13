@@ -4,16 +4,14 @@ Independent community extension for 2026 GradleRIO C++ projects. The WebAssembly
 
 ## Setup
 
-Use an amd64 rootless Docker host and [Offload](https://github.com/AgentKosticka/Offload). Select your default server first. Obtain the [Linux WPILib installation](https://docs.wpilib.org/en/stable/docs/zero-to-robot/step-2/wpilib-setup.html) for the desired season. This beta was tested with 2026.2.1. The repository and extension package do not redistribute WPILib or vendor SDKs.
+Run `offload setup user@host` with [Offload](https://github.com/AgentKosticka/Offload) on an amd64 server. From your project directory run
 
 ```sh
 offload extension install frc
-git clone --branch v1.0.0-beta.1 https://github.com/AgentKosticka/offload-frc
-cd offload-frc
-bash prepare.sh user@server "$HOME/wpilib/2026"
+offload build
 ```
 
-Review `prepare.sh` and the Dockerfile first. The helper sends the `roborio` and `maven` directories plus a Dockerfile to the same SSH account you configured for Offload. It builds and pins your own environment ID. The reference digest in the manifest assumes a preloaded environment. The helper uses network access to install Debian build dependencies. Budget several GiB for the image and persistent caches.
+Docker pulls the digest-pinned public toolchain on first use. Allow several GiB for images and caches. The optional `prepare.sh` helper is for custom environments only.
 
 ## Usage
 
