@@ -1,0 +1,36 @@
+apiVersion: offload.dev/v1
+kind: Extension
+metadata:
+  id: offload/frc
+  name: FRC
+  version: 1.0.0-beta.1
+  description: Build WPILib C++ projects with the project's Gradle wrapper
+  license: Apache-2.0
+compatibility: {core: ">=1.0.0 <2.0.0"}
+detect:
+  files: [build.gradle, gradlew, gradle/wrapper/gradle-wrapper.jar]
+plugin: plugin.wasm
+inputs:
+  offline: {type: boolean, default: "false"}
+permissions:
+  projectRead: [build.gradle, settings.gradle]
+  remoteNetwork: true
+  artifactWrite: [dist/frc/]
+environment: &env
+  image: sha256:adb02130c76e8e8c92c5be6f5edd0f6c92ed2d0cd95c7f5e85bd6196cedb5101
+environments:
+  "2026": *env
+sync:
+  exclude: ["/build/", ".gradle/", "logs/", "node_modules/", "dist/", ".vscode/", ".claude/", ".github/", ".pytest_cache/", "docs/", "tools/", ".cache/"]
+caches:
+  - {id: gradle, path: /cache/gradle, key: "2026"}
+actions:
+  build:
+    artifacts:
+      - {from: "build/**/install/frcUserProgram/linuxathena/release/lib/frcUserProgram", to: dist/frc/frcUserProgram}
+      - {from: "build/**/install/frcUserProgram/linuxathena/release/lib/*.{so,so.[0-9]*}", to: dist/frc/libs/}
+      - {from: "build/**/test-results/**/*.xml", to: dist/frc/tests/}
+  test:
+    artifacts:
+      - {from: "build/**/test-results/**/*.xml", to: dist/frc/tests/}
+  clean: {}

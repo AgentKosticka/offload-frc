@@ -1,0 +1,12 @@
+[package]
+name = "offload-frc"
+version = "1.0.0"
+license = "Apache-2.0"
+edition = "2021"
+
+[dependencies]
+offload-sdk = { path = "sdk" }
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
