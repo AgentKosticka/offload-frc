@@ -3,7 +3,7 @@ kind: Extension
 metadata:
   id: offload/frc
   name: FRC
-  version: 1.0.0-beta.2
+  version: 1.0.0-beta.3
   description: Build WPILib C++ projects with the project's Gradle wrapper
   license: Apache-2.0
 compatibility: {core: ">=1.0.0 <2.0.0"}

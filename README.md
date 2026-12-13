@@ -2,6 +2,8 @@
 
 Independent community extension for 2026 GradleRIO C++ projects. The WebAssembly planner recognizes the Gradle plugin version and selects a compatible Docker environment. It uses the project's own Gradle wrapper. No changes to the checkout or local editor settings are required.
 
+Gradle commands use the shell path reported by the selected Offload server. Older servers or invalid shell paths fall back to `/bin/sh`.
+
 ## Setup
 
 Run `offload setup user@host` with [Offload](https://github.com/AgentKosticka/Offload) on an amd64 server. From your project directory run
