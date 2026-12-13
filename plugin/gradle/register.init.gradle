@@ -1,0 +1,19 @@
+// Reviewed, explicit setup. Future downloads are data, not auto-applied scripts.
+gradle.settingsEvaluated { s ->
+    if (s.gradle.parent != null) return
+    def settingsFile = new File(s.settingsDir, 'settings.gradle')
+    def script = new File(s.settingsDir, 'dist/frc/cache.gradle')
+    def installed = new File(s.settingsDir, 'gradle/offload-frc.gradle')
+    if (!settingsFile.isFile() || !script.isFile()) {
+        throw new GradleException('Run offload build first in the WPILib project root.')
+    }
+    if (installed.exists() && installed.getText('UTF-8') != script.getText('UTF-8')) {
+        throw new GradleException("Review ${script} and update ${installed} manually. Refusing to overwrite it.")
+    }
+    if (!installed.exists()) java.nio.file.Files.copy(script.toPath(), installed.toPath())
+    def hook = "apply from: new File(settingsDir, 'gradle/offload-frc.gradle')"
+    if (!settingsFile.readLines('UTF-8').contains(hook)) {
+        settingsFile.append("\n" + hook + "\n", 'UTF-8')
+    }
+    logger.lifecycle('Offload FRC cache registered in settings.gradle')
+}

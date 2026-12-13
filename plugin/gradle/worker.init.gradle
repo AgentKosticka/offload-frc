@@ -1,0 +1,90 @@
+import java.nio.file.Files
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import org.gradle.api.internal.tasks.SnapshotTaskInputsBuildOperationType as Snapshot
+import org.gradle.api.internal.tasks.execution.ExecuteTaskBuildOperationType as Execute
+import org.gradle.internal.operations.*
+
+// In Gradle 8.11 a task's input snapshot is a child operation of its execution.
+// Join by operation ID, since builds may execute several tasks concurrently.
+class ReleaseKeys implements BuildOperationListener {
+    private final Map snapshots = new ConcurrentHashMap()
+    final Map keys = new ConcurrentHashMap()
+
+    void started(BuildOperationDescriptor op, OperationStartEvent event) {}
+    void progress(OperationIdentifier id, OperationProgressEvent event) {}
+
+    void finished(BuildOperationDescriptor op, OperationFinishEvent event) {
+        def result = event.result
+        if (result instanceof Snapshot.Result && op.parentId != null) {
+            def hash = result.hashBytes
+            if (hash != null) snapshots.put(op.parentId, hash.encodeHex().toString())
+        } else if (op.details instanceof Execute.Details) {
+            def key = snapshots.remove(op.id)
+            if (op.details.buildPath != ':' || event.failure != null || !key ||
+                    !(result instanceof Execute.Result) || result.cachingDisabledReasonCategory ||
+                    !(result.skipMessage in [null, 'UP-TO-DATE', 'FROM-CACHE'])) return
+            def path = op.details.taskPath
+            if (path ==~ /:compileFrcUserProgram(Linuxathena)?ReleaseExecutableFrcUserProgramCpp/) {
+                keys.compile = key
+            } else if (path ==~ /:linkFrcUserProgram(Linuxathena)?ReleaseExecutable/) {
+                keys.link = key
+            }
+        }
+    }
+}
+
+def sha256(File file) {
+    def digest = MessageDigest.getInstance('SHA-256')
+    file.withInputStream { stream -> stream.eachByte(65536) { bytes, n -> digest.update(bytes, 0, n) } }
+    digest.digest().encodeHex().toString()
+}
+
+gradle.settingsEvaluated { s ->
+    if (s.gradle.parent != null) return
+    s.ext.offloadFrcWorker = true
+    def out = new File(s.settingsDir, 'build/offload-frc')
+    s.apply from: new File(out, 'cache.gradle')
+    def cache = s.buildCache.local.directory
+    def listener = new ReleaseKeys()
+    def manager = s.gradle.services.get(BuildOperationListenerManager)
+    manager.addListener(listener)
+    s.gradle.buildFinished { result ->
+        manager.removeListener(listener)
+        if (result.failure) return
+
+        def executable = new File(out, 'release/frcUserProgram')
+        if (!executable.isFile() || !executable.length()) {
+            throw new GradleException('Offload FRC: missing or empty release executable')
+        }
+        def manifest = ["gradle=${s.gradle.gradleVersion}", 'format=1',
+                        "executableSha256=${sha256(executable)}"]
+        for (kind in ['compile', 'link']) {
+            def dest = new File(out, "${kind}.entry")
+            Files.deleteIfExists(dest.toPath())
+            def key = listener.keys[kind]
+            if (key ==~ /[0-9a-f]{32}/ && new File(cache, key).isFile()) {
+                Files.copy(new File(cache, key).toPath(), dest.toPath())
+                manifest.add("${kind}=${key}")
+                manifest.add("${kind}Sha256=${sha256(dest)}")
+            } else {
+                logger.warn("Offload FRC: no reusable ${kind} entry. Gradle will build on a cache miss.")
+            }
+        }
+        new File(out, 'cache.properties').setText(manifest.join('\n') + '\n', 'UTF-8')
+        logger.lifecycle('To register once, run ./gradlew -I dist/frc/register.init.gradle help')
+    }
+}
+
+gradle.rootProject { p ->
+    if (p.gradle.parent != null) return
+    // Gradle omits the platform in task names for roboRIO-only projects.
+    p.tasks.register('offloadFrcStage', Sync) { stage ->
+        def install = p.deploy.targets.roborio.artifacts.frcCpp.installTaskProvider
+        stage.dependsOn(install)
+        stage.from(install.map { it.installDirectory.dir('lib').get() })
+        stage.include 'frcUserProgram', '*.so', '*.so.*'
+        stage.exclude '*.debug'
+        stage.into p.file('build/offload-frc/release')
+    }
+}

@@ -1,0 +1,85 @@
+// Applied to Settings on both machines. Leave GradleRIO's task graph intact.
+import org.gradle.language.cpp.tasks.CppCompile
+import org.gradle.nativeplatform.tasks.LinkExecutable
+import org.gradle.api.tasks.PathSensitivity
+
+def worker = settings.ext.has('offloadFrcWorker')
+def root = settingsDir
+def bundle = new File(root, 'dist/frc')
+def cache = new File(root, '.gradle/offload-frc/cache')
+if (!worker) {
+    // Limit this settings hook to deployments. Ordinary builds and simulation keep
+    // the project's normal cache configuration.
+    if (!gradle.startParameter.taskNames.any { it in ['deploy', ':deploy'] }) return
+    if (gradle.startParameter.rerunTasks || gradle.startParameter.projectProperties.containsKey('debugMode')) return
+    def manifest = new File(bundle, 'cache.properties')
+    if (!manifest.isFile()) return
+    def entries = new Properties()
+    manifest.withInputStream { entries.load(it) }
+    if (entries.gradle != gradle.gradleVersion || entries.format != '1' || !entries.compile) return
+
+    // Only expose entries from the current download. Gradle itself computes
+    // the lookup keys, including all its native input fingerprints.
+    def sha256 = { File f ->
+        def digest = java.security.MessageDigest.getInstance('SHA-256')
+        f.withInputStream { stream -> stream.eachByte(65536) { bytes, n -> digest.update(bytes, 0, n) } }
+        digest.digest().encodeHex().toString()
+    }
+    // Use a private directory per pair so an older entry cannot mask a miss.
+    cache = new File(cache, sha256(manifest))
+    cache.mkdirs()
+    for (kind in ['compile', 'link']) {
+        def key = entries[kind]
+        if (!key) continue
+        def entry = new File(bundle, "${kind}.entry")
+        if (!(key ==~ /[0-9a-f]{32}/) || !entry.isFile() || sha256(entry) != entries[kind + 'Sha256']) {
+            logger.warn("Offload FRC: incomplete ${kind} cache download. Using normal Gradle build.")
+            return
+        }
+        def file = new File(cache, key)
+        if (!file.isFile() || sha256(file) != entries[kind + 'Sha256']) {
+            def temp = File.createTempFile('entry-', '.tmp', cache)
+            try {
+                java.nio.file.Files.copy(entry.toPath(), temp.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                if (sha256(temp) != entries[kind + 'Sha256']) return
+                java.nio.file.Files.move(temp.toPath(), file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                temp.delete()
+            }
+        }
+    }
+}
+
+gradle.startParameter.buildCacheEnabled = true
+buildCache.local.directory = cache
+buildCache.local.enabled = true
+buildCache.local.push = worker
+
+gradle.rootProject { p ->
+    // Gradle tracks C++ sources and included headers incrementally. Declaring
+    // them again as ordinary file inputs forces a full rebuild on every edit.
+    def trackConfiguration = { task ->
+        task.inputs.files(p.fileTree(root) {
+            include 'vendordeps/**', 'build.gradle', 'gradle.properties',
+                    'gradle/wrapper/gradle-wrapper.properties'
+        }).withPropertyName('offloadFrcInputs').withPathSensitivity(PathSensitivity.RELATIVE)
+    }
+    p.tasks.withType(CppCompile).configureEach { t ->
+        if (t.name ==~ /compileFrcUserProgram(Linuxathena)?ReleaseExecutableFrcUserProgramCpp/) {
+            trackConfiguration(t)
+        }
+    }
+    p.tasks.withType(LinkExecutable).configureEach { t ->
+        if (!(t.name ==~ /linkFrcUserProgram(Linuxathena)?ReleaseExecutable/)) return
+        trackConfiguration(t)
+        // Gradle fingerprints all library contents. Also track archive order,
+        // without keying on filesystem enumeration of shared OpenCV libraries.
+        t.inputs.property('offloadArchiveOrder', p.provider {
+            t.libs.files.findAll { it.name.endsWith('.a') }*.name
+        })
+        t.outputs.cacheIf('Standard GradleRIO release link for roboRIO GCC') {
+            t.targetPlatform.get().name == 'linuxathena' && t.toolChain.get().name == 'roboRioGcc' &&
+                !t.debuggable.get() && t.linkerArgs.get() == ['-rdynamic', '-pthread', '-ldl', '-latomic', "-Wl,-rpath,'\$ORIGIN'"]
+        }
+    }
+}

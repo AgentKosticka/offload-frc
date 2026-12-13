@@ -1,0 +1,28 @@
+// Test fixture only. Keep the deploy graph but never discover or contact hardware.
+// Invoke the real GradleRIO artifact with an in-memory DeployUtils transport.
+gradle.taskGraph.whenReady { graph ->
+    def p = gradle.rootProject
+    def artifact = p.deploy.targets.roborio.artifacts.frcCpp
+    assert graph.hasTask(artifact.installTaskProvider.get())
+    assert graph.hasTask(':deployfrcCpproborio')
+    graph.allTasks.each { t ->
+        if (!(t.name ==~ /(compile|link|install|frcUserProgram).*/)) {
+            t.onlyIf { false }
+        }
+    }
+    gradle.buildFinished { result ->
+        if (result.failure || gradle.startParameter.dryRun) return
+        def iface = artifact.class.methods.find { it.name == 'deploy' }.parameterTypes[0]
+        def context
+        context = [
+            put: { Object... args ->
+                if (args[0] instanceof File) {
+                    assert args[1] == 'frcUserProgram'
+                    new File(p.buildDir, 'captured').bytes = args[0].bytes
+                }
+            },
+            subContext: { path -> context }
+        ].asType(iface)
+        artifact.deploy(context)
+    }
+}

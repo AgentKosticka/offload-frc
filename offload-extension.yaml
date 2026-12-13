@@ -3,7 +3,7 @@ kind: Extension
 metadata:
   id: offload/frc
   name: FRC
-  version: 1.0.0-beta.3
+  version: 1.0.0-beta.4
   description: Build WPILib C++ projects with the project's Gradle wrapper
   license: Apache-2.0
 compatibility: {core: ">=1.0.0 <2.0.0"}
@@ -22,14 +22,15 @@ environment: &env
 environments:
   "2026": *env
 sync:
-  exclude: ["/build/", ".gradle/", "logs/", "node_modules/", "dist/", ".vscode/", ".claude/", ".github/", ".pytest_cache/", "docs/", "tools/", ".cache/"]
+  exclude: ["/build/", "/graphify-out/", ".gradle/", "logs/", "node_modules/", "dist/", ".vscode/", ".claude/", ".github/", ".pytest_cache/", "docs/", "tools/", ".cache/"]
 caches:
   - {id: gradle, path: /cache/gradle, key: "2026"}
 actions:
   build:
     artifacts:
-      - {from: "build/**/install/frcUserProgram/linuxathena/release/lib/frcUserProgram", to: dist/frc/frcUserProgram}
-      - {from: "build/**/install/frcUserProgram/linuxathena/release/lib/*.{so,so.[0-9]*}", to: dist/frc/libs/}
+      - {from: build/offload-frc/release/frcUserProgram, to: dist/frc/frcUserProgram}
+      - {from: "build/offload-frc/release/*.{so,so.[0-9]*}", to: dist/frc/libs/}
+      - {from: "build/offload-frc/{cache.gradle,register.init.gradle,cache.properties,compile.entry,link.entry}", to: dist/frc/}
       - {from: "build/**/test-results/**/*.xml", to: dist/frc/tests/}
   test:
     artifacts:
