@@ -15,5 +15,14 @@ gradle.settingsEvaluated { s ->
     if (!settingsFile.readLines('UTF-8').contains(hook)) {
         settingsFile.append("\n" + hook + "\n", 'UTF-8')
     }
+    // Set the default before Gradle parses CLI overrides on future invocations.
+    def propertiesFile = new File(s.settingsDir, 'gradle.properties')
+    def properties = new Properties()
+    if (propertiesFile.exists()) propertiesFile.withInputStream { properties.load(it) }
+    if (!properties.containsKey('org.gradle.caching')) {
+        propertiesFile.append('\norg.gradle.caching=true\n', 'UTF-8')
+    } else if (!properties.getProperty('org.gradle.caching').toBoolean()) {
+        logger.warn('Offload FRC: caching is disabled in gradle.properties. Use --build-cache to opt in.')
+    }
     logger.lifecycle('Offload FRC cache registered in settings.gradle')
 }

@@ -7,8 +7,9 @@ import org.gradle.internal.operations.*
 
 // In Gradle 8.11 a task's input snapshot is a child operation of its execution.
 // Join by operation ID, since builds may execute several tasks concurrently.
-class ReleaseKeys implements BuildOperationListener {
+class NativeKeys implements BuildOperationListener {
     private final Map snapshots = new ConcurrentHashMap()
+    final Set compiles = ConcurrentHashMap.newKeySet()
     final Map keys = new ConcurrentHashMap()
 
     void started(BuildOperationDescriptor op, OperationStartEvent event) {}
@@ -29,6 +30,8 @@ class ReleaseKeys implements BuildOperationListener {
                 keys.compile = key
             } else if (path ==~ /:linkFrcUserProgram(Linuxathena)?ReleaseExecutable/) {
                 keys.link = key
+            } else if (compiles.contains(path)) {
+                keys.put('native-' + key, key)
             }
         }
     }
@@ -46,7 +49,12 @@ gradle.settingsEvaluated { s ->
     def out = new File(s.settingsDir, 'build/offload-frc')
     s.apply from: new File(out, 'cache.gradle')
     def cache = s.buildCache.local.directory
-    def listener = new ReleaseKeys()
+    def listener = new NativeKeys()
+    s.gradle.rootProject { p ->
+        p.tasks.withType(org.gradle.language.cpp.tasks.CppCompile).configureEach { t ->
+            listener.compiles.add(t.path)
+        }
+    }
     def manager = s.gradle.services.get(BuildOperationListenerManager)
     manager.addListener(listener)
     s.gradle.buildFinished { result ->
@@ -59,7 +67,11 @@ gradle.settingsEvaluated { s ->
         }
         def manifest = ["gradle=${s.gradle.gradleVersion}", 'format=1',
                         "executableSha256=${sha256(executable)}"]
-        for (kind in ['compile', 'link']) {
+        out.listFiles().findAll { it.name ==~ /native-[0-9a-f]{32}\.entry/ }.each {
+            Files.deleteIfExists(it.toPath())
+        }
+        def extra = listener.keys.keySet().findAll { it.startsWith('native-') }.sort()
+        for (kind in ['compile', 'link'] + extra) {
             def dest = new File(out, "${kind}.entry")
             Files.deleteIfExists(dest.toPath())
             def key = listener.keys[kind]

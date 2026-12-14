@@ -96,6 +96,33 @@ def check(project, templates, desktop, pty):
     if (project / "settings.gradle").read_text().count("gradle/offload-frc.gradle") != 1:
         raise RuntimeError("Registration was not idempotent")
     capture(True)
+    # Force a clean build so UP-TO-DATE cannot mask a failed import.
+    shutil.rmtree(project / "build")
+    log = gradle("build", "-PteamNumber=9999")
+    platform_name = "Linuxathena" if desktop else ""
+    debug = f"compileFrcUserProgram{platform_name}DebugExecutableFrcUserProgramCpp"
+    if f"> Task :{debug} FROM-CACHE" not in log:
+        raise RuntimeError(log)
+    print("Restored roboRIO debug objects")
+    if desktop:
+        print("\n".join(line for line in log.splitlines() if line.startswith("> Task :compile")))
+    for kind in ("compile", "link"):
+        hit = re.search(rf"^> Task :{kind}FrcUserProgram(?:Linuxathena)?ReleaseExecutable\S* FROM-CACHE$", log, re.M)
+        if not hit:
+            raise RuntimeError(log)
+        print(hit.group())
+    if not any(sha(f) == remote_hash for f in (project / "build/exe").rglob("frcUserProgram") if f.is_file()):
+        raise RuntimeError("Local build differs from remote executable")
+    # No build/deploy task is requested here.
+    install = f"installFrcUserProgram{platform_name}ReleaseExecutable"
+    direct = gradle("clean", install, "-PteamNumber=9999")
+    for kind in ("compile", "link"):
+        if not re.search(rf"^> Task :{kind}FrcUserProgram{platform_name}ReleaseExecutable\S* FROM-CACHE$", direct, re.M):
+            raise RuntimeError(direct)
+    for flag in ("--no-build-cache", "--rerun-tasks"):
+        forced = gradle("clean", debug, flag, "-PteamNumber=9999")
+        if f"> Task :{debug}" not in forced.splitlines():
+            raise RuntimeError(forced)
     # The first local miss seeds Gradle's native compiler history. On the next
     # edit only the source including robot.h should be passed to the compiler.
     task = "compileFrcUserProgram" + ("Linuxathena" if desktop else "") + "ReleaseExecutableFrcUserProgramCpp"

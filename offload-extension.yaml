@@ -3,7 +3,7 @@ kind: Extension
 metadata:
   id: offload/frc
   name: FRC
-  version: 1.0.0-beta.4
+  version: 1.0.0-beta.5
   description: Build WPILib C++ projects with the project's Gradle wrapper
   license: Apache-2.0
 compatibility: {core: ">=1.0.0 <2.0.0"}
@@ -30,6 +30,7 @@ actions:
     artifacts:
       - {from: build/offload-frc/release/frcUserProgram, to: dist/frc/frcUserProgram}
       - {from: "build/offload-frc/release/*.{so,so.[0-9]*}", to: dist/frc/libs/}
+      - {from: "build/offload-frc/native-*.entry", to: dist/frc/}
       - {from: "build/offload-frc/{cache.gradle,register.init.gradle,cache.properties,compile.entry,link.entry}", to: dist/frc/}
       - {from: "build/**/test-results/**/*.xml", to: dist/frc/tests/}
   test:

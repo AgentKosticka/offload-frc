@@ -8,15 +8,12 @@ def root = settingsDir
 def bundle = new File(root, 'dist/frc')
 def cache = new File(root, '.gradle/offload-frc/cache')
 if (!worker) {
-    // Limit this settings hook to deployments. Ordinary builds and simulation keep
-    // the project's normal cache configuration.
-    if (!gradle.startParameter.taskNames.any { it in ['deploy', ':deploy'] }) return
-    if (gradle.startParameter.rerunTasks || gradle.startParameter.projectProperties.containsKey('debugMode')) return
+    if (!gradle.startParameter.buildCacheEnabled || gradle.startParameter.rerunTasks) return
     def manifest = new File(bundle, 'cache.properties')
     if (!manifest.isFile()) return
     def entries = new Properties()
     manifest.withInputStream { entries.load(it) }
-    if (entries.gradle != gradle.gradleVersion || entries.format != '1' || !entries.compile) return
+    if (entries.gradle != gradle.gradleVersion || entries.format != '1') return
 
     // Only expose entries from the current download. Gradle itself computes
     // the lookup keys, including all its native input fingerprints.
@@ -25,12 +22,16 @@ if (!worker) {
         f.withInputStream { stream -> stream.eachByte(65536) { bytes, n -> digest.update(bytes, 0, n) } }
         digest.digest().encodeHex().toString()
     }
-    // Use a private directory per pair so an older entry cannot mask a miss.
+    // Use a private directory per manifest so an older entry cannot mask a miss.
     cache = new File(cache, sha256(manifest))
     cache.mkdirs()
-    for (kind in ['compile', 'link']) {
+    def kinds = ['compile', 'link'] + entries.stringPropertyNames().findAll {
+        it ==~ /native-[0-9a-f]{32}/
+    }
+    for (kind in kinds) {
         def key = entries[kind]
         if (!key) continue
+        if (kind.startsWith('native-') && kind != 'native-' + key) return
         def entry = new File(bundle, "${kind}.entry")
         if (!(key ==~ /[0-9a-f]{32}/) || !entry.isFile() || sha256(entry) != entries[kind + 'Sha256']) {
             logger.warn("Offload FRC: incomplete ${kind} cache download. Using normal Gradle build.")
@@ -50,7 +51,6 @@ if (!worker) {
     }
 }
 
-gradle.startParameter.buildCacheEnabled = true
 buildCache.local.directory = cache
 buildCache.local.enabled = true
 buildCache.local.push = worker
@@ -59,15 +59,30 @@ gradle.rootProject { p ->
     // Gradle tracks C++ sources and included headers incrementally. Declaring
     // them again as ordinary file inputs forces a full rebuild on every edit.
     def trackConfiguration = { task ->
+        // Registration only changes the cache default, not the native output.
+        task.inputs.property('offloadGradleProperties', p.provider {
+            def props = new Properties()
+            def file = new File(root, 'gradle.properties')
+            if (file.exists()) file.withInputStream { props.load(it) }
+            props.remove('org.gradle.caching')
+            new TreeMap(props)
+        })
         task.inputs.files(p.fileTree(root) {
-            include 'vendordeps/**', 'build.gradle', 'gradle.properties',
+            include 'vendordeps/**', 'build.gradle',
                     'gradle/wrapper/gradle-wrapper.properties'
         }).withPropertyName('offloadFrcInputs').withPathSensitivity(PathSensitivity.RELATIVE)
     }
     p.tasks.withType(CppCompile).configureEach { t ->
-        if (t.name ==~ /compileFrcUserProgram(Linuxathena)?ReleaseExecutableFrcUserProgramCpp/) {
-            trackConfiguration(t)
-        }
+        trackConfiguration(t)
+        // Keep desktop objects local to a matching host and toolchain. The
+        // roboRIO cross compiler targets the same platform on every host.
+        t.inputs.property('offloadNativeTarget', p.provider {
+            def target = t.targetPlatform.get().name
+            def tool = t.toolChain.get().name
+            def host = target == 'linuxathena' && tool == 'roboRioGcc' ?
+                'cross' : System.getProperty('os.name') + '-' + System.getProperty('os.arch')
+            [target, tool, host]
+        })
     }
     p.tasks.withType(LinkExecutable).configureEach { t ->
         if (!(t.name ==~ /linkFrcUserProgram(Linuxathena)?ReleaseExecutable/)) return
