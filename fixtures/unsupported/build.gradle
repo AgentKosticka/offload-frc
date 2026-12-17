@@ -1,1 +1,1 @@
-plugins { id 'edu.wpi.first.GradleRIO' version '2023.2.1' }
+plugins { id 'edu.wpi.first.GradleRIO' version 'invalid.2.1' }

@@ -1,4 +1,4 @@
-"""Live integration test. Requires a configured Offload server and WPILib 2026."""
+"""Live integration test. Requires a configured Offload server and WPILib templates."""
 import argparse
 import hashlib
 import os
@@ -16,7 +16,7 @@ def sha(path):
 
 def remote_build(project, pty):
     if not pty:
-        subprocess.run(["offload", "build"], cwd=project, check=True)
+        subprocess.run(["offload", "build", "--yes"], cwd=project, check=True)
         return
 
     # util-linux script records the outer PTY. Offload and Gradle both see a
@@ -25,7 +25,7 @@ def remote_build(project, pty):
     env.pop("CI", None)
     with tempfile.TemporaryDirectory() as logs:
         transcript = Path(logs) / "build.tty"
-        subprocess.run(["script", "-qec", "stty rows 36 cols 130 && offload build",
+        subprocess.run(["script", "-qec", "stty rows 36 cols 130 && offload build --yes",
                         str(transcript)], cwd=project, check=True, env=env)
         output = transcript.read_bytes()
         # Require Gradle's ANSI progress bar, not just Offload's spinner.
@@ -34,10 +34,10 @@ def remote_build(project, pty):
 
 
 def check(project, templates, desktop, pty):
-    def gradle(*args):
+    def gradle(*args, **env):
         wrapper = "gradlew.bat" if os.name == "nt" else "gradlew"
         proc = subprocess.run([str(project / wrapper), "--daemon", "--offline", "--console=plain",
-                               *args], cwd=project, stdout=subprocess.PIPE,
+                               *args], cwd=project, env={**os.environ, **env}, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, errors="replace")
         if proc.returncode:
             raise RuntimeError(proc.stdout)
@@ -61,19 +61,82 @@ def check(project, templates, desktop, pty):
         return digest
 
     # Use a new template with a real WPILib header and a local header.
+    version = (templates / "version.txt").read_text().strip()
+    year = version.split(".")[0]
+    if not re.fullmatch(r"[0-9]{4}", year):
+        raise ValueError("Invalid WPILib template version")
     shared = templates / "shared"
     for name in ("gradlew", "gradlew.bat", "settings.gradle"):
         shutil.copy2(shared / name, project)
     (project / "gradlew").chmod(0o755)
     shutil.copytree(shared / "gradle", project / "gradle")
-    build = (templates / "cpp/build.gradle").read_text().replace("###GRADLERIOREPLACE###", "2026.2.1")
+    build = (templates / "cpp/build.gradle").read_text().replace("###GRADLERIOREPLACE###", version)
+    if "wpi.platforms.systemcore" in build:
+        if desktop:
+            build = build.replace("includeDesktopSupport = false", "includeDesktopSupport = true")
+            build = build.replace("wpi.sim.addGui().defaultEnabled = true",
+                                  "wpi.sim.addGui().defaultEnabled = false")
+            shutil.copytree(templates / "cpp/src/test", project / "src/test")
+            (project / "src/test/cpp/check.cpp").write_text(
+                '#include <catch2/catch_test_macros.hpp>\n#include <filesystem>\n'
+                'TEST_CASE("Offload relocated source") { REQUIRE(std::filesystem::exists(__FILE__)); }\n')
+        (project / "build.gradle").write_text(build)
+        prefs = project / ".wpilib/wpilib_preferences.json"
+        prefs.parent.mkdir()
+        prefs.write_text('{"teamNumber":9999,"projectYear":"%s","language":"cpp"}' % year)
+        source = project / "src/main/cpp/main.cpp"
+        source.parent.mkdir(parents=True)
+        source.write_text('#ifndef RUNNING_WPILIB_TESTS\n#include <wpi/hal/HAL.h>\n#include <cstdio>\n'
+                          'int main(){ HAL_Initialize(); std::puts("Offload HAL ready"); return 0; }\n#endif\n')
+        native = project / "build/exe/wpilibUserProgram"
+        if desktop:
+            native /= "linuxsystemcore"
+        native /= "release/wpilibUserProgram"
+        remote = project / "dist/frc/frcUserProgram"
+        link = "linkWpilibUserProgram" + ("Linuxsystemcore" if desktop else "") + "ReleaseExecutable FROM-CACHE"
+        remote_build(project, pty)
+        log = gradle("clean", "build")
+        if link not in log or sha(remote) != sha(native):
+            raise RuntimeError(log)
+        if desktop:
+            def assert_catch_hits(output):
+                for mode in ("Debug", "Release"):
+                    task = f"runWpilibUserProgramCatch2TestLinuxx86-64{mode}GoogleTestExe"
+                    if f":{task} FROM-CACHE" not in output:
+                        raise RuntimeError(output)
+
+            assert_catch_hits(log)
+            simulation = gradle("simulateNative")
+            if "Offload HAL ready" not in simulation:
+                raise RuntimeError(simulation)
+            fixture = project / "src/test/resources/probe.txt"
+            fixture.parent.mkdir(exist_ok=True)
+            fixture.write_text("changed fixture")
+            checked = gradle("check")
+            if checked.count("All tests passed") < 2:
+                raise RuntimeError(checked)
+            result = subprocess.run(["offload", "test"], cwd=project, check=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            assert_catch_hits(result.stdout)
+            print("Verified simulation and Catch2 in both directions")
+        before = sha(native)
+        source.write_text(source.read_text().replace("return 0", "return 1"))
+        gradle("build")
+        log = subprocess.check_output(["offload", "build"], cwd=project, text=True)
+        if link not in log or sha(remote) != sha(native) or sha(native) == before:
+            raise RuntimeError(log)
+        print("Verified SystemCore release link in both directions")
+        return
     if desktop:
         shutil.copytree(templates / "cpp/src/test", project / "src/test")
+        (project / "src/test/cpp/header.cpp").write_text(
+            '#include "gtest/gtest.h"\n#include <filesystem>\n'
+            'TEST(Offload, RelocatedSource) { EXPECT_TRUE(std::filesystem::exists(__FILE__)) << __FILE__; }\n')
         build = build.replace("includeDesktopSupport = false", "includeDesktopSupport = true")
     (project / "build.gradle").write_text(build)
     (project / ".wpilib").mkdir()
     (project / ".wpilib/wpilib_preferences.json").write_text(
-        '{"teamNumber":9999,"projectYear":"2026","language":"cpp"}')
+        '{"teamNumber":9999,"projectYear":"%s","language":"cpp"}' % year)
     header = project / "src/main/include/robot.h"
     source = project / "src/main/cpp/main.cpp"
     for path in (source, header):
@@ -91,8 +154,9 @@ def check(project, templates, desktop, pty):
     if f"executableSha256={remote_hash}" not in (bundle / "cache.properties").read_text().splitlines():
         raise RuntimeError("Downloaded executable does not match the worker manifest")
     print("Remote executable SHA-256", remote_hash)
-    for _ in range(2):
-        gradle("-I", "dist/frc/register.init.gradle", "help")
+    repeat = subprocess.check_output(["offload", "build"], cwd=project, text=True)
+    if "UP-TO-DATE" not in repeat:
+        raise RuntimeError(repeat)
     if (project / "settings.gradle").read_text().count("gradle/offload-frc.gradle") != 1:
         raise RuntimeError("Registration was not idempotent")
     capture(True)
@@ -106,6 +170,40 @@ def check(project, templates, desktop, pty):
     print("Restored roboRIO debug objects")
     if desktop:
         print("\n".join(line for line in log.splitlines() if line.startswith("> Task :compile")))
+        if platform.system() == "Linux" and platform.machine() == "x86_64":
+            tests = [line for line in log.splitlines()
+                     if line.startswith("> Task :compileFrcUserProgramTestLinuxx86-64")
+                     and "CompileCommands" not in line]
+            if not tests or any("FROM-CACHE" not in line for line in tests):
+                raise RuntimeError("Desktop compiler cache miss\n" + log)
+            run = "runFrcUserProgramTestLinuxx86-64DebugGoogleTestExe"
+
+            def check_run(output, restored):
+                if restored:
+                    if f"> Task :{run} FROM-CACHE" not in output or "[ RUN      ]" in output:
+                        raise RuntimeError("Expected a cached test result\n" + output)
+                elif "[ RUN      ] Offload.RelocatedSource" not in output:
+                    raise RuntimeError("Expected test execution\n" + output)
+
+            def remote_test():
+                return subprocess.run(["offload", "test"], cwd=project, text=True,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      check=True).stdout
+
+            check_run(log, True)
+            fixture = project / "src/test/resources/cache-fixture.txt"
+            fixture.parent.mkdir(exist_ok=True)
+            fixture.write_text("local revision")
+            check_run(gradle(run), False)
+            check_run(remote_test(), True)
+            fixture.write_text("remote revision")
+            check_run(remote_test(), False)
+            check_run(gradle(run), True)
+            check_run(gradle(run, GTEST_FILTER="Offload.RelocatedSource"), False)
+            check_run(gradle(run), True)
+            fixture.unlink()
+            check_run(gradle(run), True)
+            print("Restored GoogleTest results in both directions")
     for kind in ("compile", "link"):
         hit = re.search(rf"^> Task :{kind}FrcUserProgram(?:Linuxathena)?ReleaseExecutable\S* FROM-CACHE$", log, re.M)
         if not hit:
@@ -113,6 +211,9 @@ def check(project, templates, desktop, pty):
         print(hit.group())
     if not any(sha(f) == remote_hash for f in (project / "build/exe").rglob("frcUserProgram") if f.is_file()):
         raise RuntimeError("Local build differs from remote executable")
+    if desktop:
+        subprocess.run(["offload", "test"], cwd=project, check=True)
+        gradle("runFrcUserProgramTestLinuxx86-64DebugGoogleTestExe")
     # No build/deploy task is requested here.
     install = f"installFrcUserProgram{platform_name}ReleaseExecutable"
     direct = gradle("clean", install, "-PteamNumber=9999")
@@ -143,10 +244,26 @@ def check(project, templates, desktop, pty):
     first = capture(False)
     second = check_edit(header, "#define ROBOT 98\n", first)
     original = source.read_text()
-    check_edit(source, original.replace("? ROBOT :", "? ROBOT + 1 :"), second)
+    local_hash = check_edit(source, original.replace("? ROBOT :", "? ROBOT + 1 :"), second)
+    # This revision has only ever been built locally.
+    result = subprocess.run(["offload", "build"], cwd=project, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True)
+    for kind in ("compile", "link"):
+        hit = re.search(rf"^> Task :{kind}FrcUserProgram{platform_name}ReleaseExecutable\S* FROM-CACHE$", result.stdout, re.M)
+        if not hit:
+            raise RuntimeError(result.stdout)
+        print("Worker restored", hit.group())
+    if sha(bundle / "frcUserProgram") != local_hash:
+        raise RuntimeError("Worker did not restore the local program")
     source.write_text(original)
     header.write_text("#define ROBOT 42\n")
     capture(True)
+    subprocess.run(["offload", "clean"], cwd=project, check=True)
+    if (bundle / "frcUserProgram").exists():
+        raise RuntimeError("Clean left a managed executable")
+    remote_build(project, False)
+    if sha(bundle / "frcUserProgram") != remote_hash:
+        raise RuntimeError("Clean rebuild produced a different program")
 
 
 if __name__ == "__main__":

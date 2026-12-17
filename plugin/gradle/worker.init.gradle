@@ -9,7 +9,7 @@ import org.gradle.internal.operations.*
 // Join by operation ID, since builds may execute several tasks concurrently.
 class NativeKeys implements BuildOperationListener {
     private final Map snapshots = new ConcurrentHashMap()
-    final Set compiles = ConcurrentHashMap.newKeySet()
+    final Set portable = ConcurrentHashMap.newKeySet()
     final Map keys = new ConcurrentHashMap()
 
     void started(BuildOperationDescriptor op, OperationStartEvent event) {}
@@ -26,11 +26,11 @@ class NativeKeys implements BuildOperationListener {
                     !(result instanceof Execute.Result) || result.cachingDisabledReasonCategory ||
                     !(result.skipMessage in [null, 'UP-TO-DATE', 'FROM-CACHE'])) return
             def path = op.details.taskPath
-            if (path ==~ /:compileFrcUserProgram(Linuxathena)?ReleaseExecutableFrcUserProgramCpp/) {
+            if (path ==~ /:compile(FrcUserProgram(Linuxathena)?|WpilibUserProgram(Linuxsystemcore)?)ReleaseExecutable(Frc|Wpilib)UserProgramCpp/) {
                 keys.compile = key
-            } else if (path ==~ /:linkFrcUserProgram(Linuxathena)?ReleaseExecutable/) {
+            } else if (path ==~ /:link(FrcUserProgram(Linuxathena)?|WpilibUserProgram(Linuxsystemcore)?)ReleaseExecutable/) {
                 keys.link = key
-            } else if (compiles.contains(path)) {
+            } else if (portable.contains(path)) {
                 keys.put('native-' + key, key)
             }
         }
@@ -48,11 +48,28 @@ gradle.settingsEvaluated { s ->
     s.ext.offloadFrcWorker = true
     def out = new File(s.settingsDir, 'build/offload-frc')
     s.apply from: new File(out, 'cache.gradle')
+    def testOnly = Boolean.getBoolean('offload.testOnly')
+    if (testOnly) out = new File(out, 'test-cache')
+    if (testOnly) {
+        s.gradle.taskGraph.whenReady { graph ->
+            if (!graph.allTasks.any { it instanceof org.gradle.nativeplatform.test.tasks.RunTestExecutable && it.enabled }) {
+                throw new GradleException('Offload FRC: check has no enabled native tests. Enable desktop support and configure Catch2 or GoogleTest.')
+            }
+        }
+    }
     def cache = s.buildCache.local.directory
     def listener = new NativeKeys()
     s.gradle.rootProject { p ->
         p.tasks.withType(org.gradle.language.cpp.tasks.CppCompile).configureEach { t ->
-            listener.compiles.add(t.path)
+            listener.portable.add(t.path)
+        }
+        for (type in [org.gradle.nativeplatform.tasks.LinkExecutable,
+                      org.gradle.nativeplatform.test.tasks.RunTestExecutable]) {
+            p.tasks.withType(type).configureEach { t ->
+                if (t.name ==~ /(link|run)(FrcUserProgramTest|WpilibUserProgramCatch2Test)Linuxx86-64(Debug|Release)GoogleTestExe/) {
+                    listener.portable.add(t.path)
+                }
+            }
         }
     }
     def manager = s.gradle.services.get(BuildOperationListenerManager)
@@ -62,16 +79,17 @@ gradle.settingsEvaluated { s ->
         if (result.failure) return
 
         def executable = new File(out, 'release/frcUserProgram')
-        if (!executable.isFile() || !executable.length()) {
+        out.mkdirs()
+        if (!testOnly && (!executable.isFile() || !executable.length())) {
             throw new GradleException('Offload FRC: missing or empty release executable')
         }
-        def manifest = ["gradle=${s.gradle.gradleVersion}", 'format=1',
-                        "executableSha256=${sha256(executable)}"]
+        def manifest = ["gradle=${s.gradle.gradleVersion}", 'format=1']
+        if (!testOnly) manifest.add("executableSha256=${sha256(executable)}")
         out.listFiles().findAll { it.name ==~ /native-[0-9a-f]{32}\.entry/ }.each {
             Files.deleteIfExists(it.toPath())
         }
         def extra = listener.keys.keySet().findAll { it.startsWith('native-') }.sort()
-        for (kind in ['compile', 'link'] + extra) {
+        for (kind in (testOnly ? [] : ['compile', 'link']) + extra) {
             def dest = new File(out, "${kind}.entry")
             Files.deleteIfExists(dest.toPath())
             def key = listener.keys[kind]
@@ -84,7 +102,6 @@ gradle.settingsEvaluated { s ->
             }
         }
         new File(out, 'cache.properties').setText(manifest.join('\n') + '\n', 'UTF-8')
-        logger.lifecycle('To register once, run ./gradlew -I dist/frc/register.init.gradle help')
     }
 }
 
@@ -92,10 +109,14 @@ gradle.rootProject { p ->
     if (p.gradle.parent != null) return
     // Gradle omits the platform in task names for roboRIO-only projects.
     p.tasks.register('offloadFrcStage', Sync) { stage ->
-        def install = p.deploy.targets.roborio.artifacts.frcCpp.installTaskProvider
+        def targets = p.deploy.targets
+        def system = targets.findByName('systemcore')
+        def artifact = system ? system.artifacts.wpilibCpp : targets.roborio.artifacts.frcCpp
+        def install = artifact.installTaskProvider
         stage.dependsOn(install)
         stage.from(install.map { it.installDirectory.dir('lib').get() })
-        stage.include 'frcUserProgram', '*.so', '*.so.*'
+        stage.include(system ? 'wpilibUserProgram' : 'frcUserProgram', '*.so', '*.so.*')
+        stage.rename '^wpilibUserProgram$', 'frcUserProgram'
         stage.exclude '*.debug'
         stage.into p.file('build/offload-frc/release')
     }

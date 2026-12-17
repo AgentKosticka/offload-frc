@@ -1,0 +1,210 @@
+// Applied to Settings on both machines. Leave GradleRIO's task graph intact.
+import org.gradle.language.cpp.tasks.CppCompile
+import org.gradle.nativeplatform.tasks.LinkExecutable
+import org.gradle.api.tasks.PathSensitivity
+
+def worker = settings.ext.has('offloadFrcWorker')
+def root = settingsDir
+def bundle = new File(root, 'dist/frc')
+def exchange = new File(root, '.gradle/offload-frc/exchange')
+def cache = worker ? new File(root, '.gradle/offload-frc/worker') : exchange
+if (worker && exchange.isDirectory()) {
+    cache.mkdirs()
+    exchange.listFiles().findAll { it.name ==~ /[0-9a-f]{32}/ }.each { entry ->
+        def dest = new File(cache, entry.name)
+        if (!dest.exists()) {
+            def temp = File.createTempFile('import-', '.tmp', cache)
+            try {
+                java.nio.file.Files.copy(entry.toPath(), temp.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                java.nio.file.Files.move(temp.toPath(), dest.toPath())
+            } finally { temp.delete() }
+        }
+    }
+}
+def importEntries = { File bundleDir ->
+    def manifest = new File(bundleDir, 'cache.properties')
+    if (!manifest.isFile()) return
+    def entries = new Properties()
+    manifest.withInputStream { entries.load(it) }
+    if (entries.gradle != gradle.gradleVersion || entries.format != '1') return
+
+    // Verify each downloaded entry before adding it to the shared key space.
+    // Gradle computes the lookup keys for every native invocation.
+    def sha256 = { File f ->
+        def digest = java.security.MessageDigest.getInstance('SHA-256')
+        f.withInputStream { stream -> stream.eachByte(65536) { bytes, n -> digest.update(bytes, 0, n) } }
+        digest.digest().encodeHex().toString()
+    }
+    cache.mkdirs()
+    def kinds = ['compile', 'link'] + entries.stringPropertyNames().findAll {
+        it ==~ /native-[0-9a-f]{32}/
+    }
+    for (kind in kinds) {
+        def key = entries[kind]
+        if (!key) continue
+        if (kind.startsWith('native-') && kind != 'native-' + key) return
+        def entry = new File(bundleDir, "${kind}.entry")
+        if (!(key ==~ /[0-9a-f]{32}/) || !entry.isFile() || sha256(entry) != entries[kind + 'Sha256']) {
+            logger.warn("Offload FRC: incomplete ${kind} cache download. Using normal Gradle build.")
+            return
+        }
+        def file = new File(cache, key)
+        if (!file.isFile() || sha256(file) != entries[kind + 'Sha256']) {
+            def temp = File.createTempFile('entry-', '.tmp', cache)
+            try {
+                java.nio.file.Files.copy(entry.toPath(), temp.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                if (sha256(temp) != entries[kind + 'Sha256']) return
+                java.nio.file.Files.move(temp.toPath(), file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                temp.delete()
+            }
+        }
+    }
+}
+
+if (!worker && gradle.startParameter.buildCacheEnabled && !gradle.startParameter.rerunTasks) {
+    importEntries(bundle)
+    importEntries(new File(bundle, 'test-cache'))
+}
+
+buildCache.local.directory = cache
+buildCache.local.enabled = true
+buildCache.local.push = true
+
+gradle.rootProject { p ->
+    // Keep host GCC untouched. Only opt into the matching Linux desktop
+    // compiler in a checkout with this integration and the private SDK.
+    def linux = System.getProperty('os.name') == 'Linux' && System.getProperty('os.arch') == 'amd64'
+    def tools = new File(System.getProperty('user.home'), '.cache/offload/toolchains')
+    def key = java.security.MessageDigest.getInstance('SHA-256')
+        .digest(root.canonicalPath.getBytes('UTF-8')).encodeHex().toString()
+    def selection = new File(tools, "selected/${key}")
+    def sdk = !worker && selection.isFile() ? selection.getText('UTF-8').trim() : ''
+    def bin = sdk ==~ /[0-9a-f]{64}/ ? new File(tools, "${sdk}/bin") : null
+    if (linux) {
+        p.plugins.withId('cpp') {
+            p.model {
+                toolChains {
+                    withType(org.gradle.nativeplatform.toolchain.Gcc) { chain ->
+                        if (chain.name != 'gcc') return
+                        if (bin && new File(bin, 'g++').canExecute() && new File(bin, 'gcc').canExecute()) {
+                            chain.path(bin)
+                        }
+                        // Gradle hashes the portable mapping below. Resolve its
+                        // source prefix only when invoking the local compiler.
+                        chain.eachPlatform { platform ->
+                            platform.cppCompiler.withArguments { args ->
+                                def marker = '-fmacro-prefix-map=/workspace/='
+                                args.replaceAll { arg -> arg.startsWith(marker) ?
+                                    "-fmacro-prefix-map=${root}/=" + arg.substring(marker.length()) : arg }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Gradle 8.11 runs native tests from the result directory. __FILE__
+        // must resolve the same fixtures after objects move between checkouts.
+        p.gradle.taskGraph.whenReady { graph ->
+            graph.allTasks.findAll { it.project == p &&
+                it instanceof org.gradle.nativeplatform.test.tasks.RunTestExecutable &&
+                it.name ==~ /run(FrcUserProgramTest|WpilibUserProgramCatch2Test)Linuxx86-64(Debug|Release)GoogleTestExe/
+            }.each { run ->
+                def launcher = new File(run.executable).toPath()
+                if (launcher.startsWith(root.toPath()) && run.outputDir.toPath().startsWith(root.toPath())) {
+                    run.executable = run.outputDir.toPath().relativize(launcher).toString()
+                }
+            }
+            graph.allTasks.findAll { it.project == p && it instanceof CppCompile &&
+                (it.name.startsWith('compileFrcUserProgramTest') || it.name.startsWith('compileWpilibUserProgramCatch2Test')) && it.toolChain.get().name == 'gcc'
+            }.each { task ->
+                def run = p.tasks.findByName('run' + task.name.substring('compile'.length()).replaceFirst(/(Frc|Wpilib)UserProgram(Catch2Test|Test)?Cpp$/, ''))
+                if (!(run instanceof org.gradle.nativeplatform.test.tasks.RunTestExecutable)) return
+                def results = run.outputDir.toPath()
+                if (!results.startsWith(root.toPath())) return
+                def relative = results.relativize(root.toPath()).toString()
+                task.compilerArgs.add('-fmacro-prefix-map=/workspace/=' + (relative ? relative + '/' : ''))
+            }
+        }
+    }
+
+    // Gradle tracks C++ sources and included headers incrementally. Declaring
+    // them again as ordinary file inputs forces a full rebuild on every edit.
+    def trackConfiguration = { task ->
+        // Registration only changes the cache default, not the native output.
+        task.inputs.property('offloadGradleProperties', p.provider {
+            def props = new Properties()
+            def file = new File(root, 'gradle.properties')
+            if (file.exists()) file.withInputStream { props.load(it) }
+            props.remove('org.gradle.caching')
+            new TreeMap(props)
+        })
+        task.inputs.files(p.fileTree(root) {
+            include 'vendordeps/**', 'build.gradle', 'settings.gradle',
+                    'gradle/**/*.gradle', 'gradle/**/*.gradle.kts',
+                    'gradle/wrapper/gradle-wrapper.jar', 'gradle/wrapper/gradle-wrapper.properties'
+        }).withPropertyName('offloadFrcInputs').withPathSensitivity(PathSensitivity.RELATIVE)
+    }
+    p.tasks.withType(CppCompile).configureEach { t ->
+        trackConfiguration(t)
+        // Keep desktop objects local to a matching host and toolchain. The
+        // roboRIO cross compiler targets the same platform on every host.
+        t.inputs.property('offloadNativeTarget', p.provider {
+            def target = t.targetPlatform.get().name
+            def tool = t.toolChain.get().name
+            def host = [linuxathena:'roboRioGcc', linuxsystemcore:'systemCoreGcc'][target] == tool ?
+                'cross' : System.getProperty('os.name') + '-' + System.getProperty('os.arch')
+            [target, tool, host]
+        })
+    }
+    // Gradle tracks the install task's outputs (launcher, executable and
+    // runtime libraries) with relative paths. Its separate executable input
+    // is absolute by default. RunTestExecutable always launches in outputDir.
+    p.tasks.withType(org.gradle.nativeplatform.test.tasks.RunTestExecutable).configureEach { t ->
+        if (!linux || !(t.name ==~ /run(FrcUserProgramTest|WpilibUserProgramCatch2Test)Linuxx86-64(Debug|Release)GoogleTestExe/)) return
+        trackConfiguration(t)
+        t.inputs.files(p.fileTree(root) {
+            include 'src/test/**', 'src/main/deploy/**', 'src/main/resources/**',
+                    'testdata/**', 'fixtures/**'
+        }).withPropertyName('offloadTestData').withPathSensitivity(PathSensitivity.RELATIVE)
+        // Do not share filtered, sharded, live hardware or instrumented runs.
+        def standardRun = {
+            !t.ignoreFailures && !t.ignoreExitValue && !t.args && !t.argumentProviders &&
+                !t.environment.keySet().any { it ==~ /(?:CATCH_|CATCH2_|GTEST_|GMOCK_|ROUTE_TRACE_|LIVE_|HALSIM_|ASAN_|TSAN_|UBSAN_|LSAN_|LLVM_PROFILE_).*/ || it == 'LD_PRELOAD' }
+        }
+        // A filtered run must not make the next full run appear up to date.
+        t.inputs.property('offloadStandardRun', p.provider { standardRun() })
+        t.outputs.upToDateWhen { standardRun() }
+        t.outputs.cacheIf('Standard GradleRIO native test run') { standardRun() }
+    }
+    p.tasks.withType(LinkExecutable).configureEach { t ->
+        def desktopTest = linux && t.name ==~ /link(FrcUserProgramTest|WpilibUserProgramCatch2Test)Linuxx86-64(Debug|Release)GoogleTestExe/
+        if (!desktopTest && !(t.name ==~ /link(FrcUserProgram(Linuxathena)?|WpilibUserProgram(Linuxsystemcore)?)ReleaseExecutable/)) return
+        trackConfiguration(t)
+        if (desktopTest) {
+            // GCC version alone does not identify the system libraries used
+            // by the linker. A newer libc may produce an unlaunchable test.
+            def syslib = bin ? new File(bin.parentFile, 'usr/lib/x86_64-linux-gnu') : null
+            def lib = syslib && new File(syslib, 'libc.so.6').isFile() ?
+                syslib : new File('/usr/lib/x86_64-linux-gnu')
+            def runtime = ['libc.so.6', 'libstdc++.so.6', 'libm.so.6', 'libgcc_s.so.1', 'libatomic.so.1'].collect { new File(lib, it) }
+            if (!runtime.every { it.isFile() }) return
+            t.inputs.files(runtime).withPropertyName('offloadTestRuntime').withPathSensitivity(PathSensitivity.NAME_ONLY)
+        }
+        // Gradle fingerprints all library contents. Also track archive order,
+        // without keying on filesystem enumeration of shared OpenCV libraries.
+        t.inputs.property('offloadArchiveOrder', p.provider {
+            t.libs.files.findAll { it.name.endsWith('.a') }*.name
+        })
+        t.outputs.cacheIf('Standard GradleRIO release or native test link') {
+            def compatible = desktopTest ?
+                t.targetPlatform.get().name == 'linuxx86-64' && t.toolChain.get().name == 'gcc' :
+                [linuxathena:'roboRioGcc', linuxsystemcore:'systemCoreGcc'][t.targetPlatform.get().name] == t.toolChain.get().name && !(t.debuggable instanceof Boolean ? t.debuggable : t.debuggable.get())
+            def standard = ['-rdynamic', '-pthread', '-ldl', '-latomic']
+            def args = t.linkerArgs.get()
+            def withRpath = standard + ["-Wl,-rpath,'\$ORIGIN'"]
+            compatible && (args == standard || args == withRpath ||
+                (t.targetPlatform.get().name == 'linuxsystemcore' && args == withRpath + ['-lsystemd']))
+        }
+    }
+}

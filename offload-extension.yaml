@@ -3,37 +3,64 @@ kind: Extension
 metadata:
   id: offload/frc
   name: FRC
-  version: 1.0.0-beta.5
+  version: 1.0.0-beta.7
   description: Build WPILib C++ projects with the project's Gradle wrapper
   license: Apache-2.0
 compatibility: {core: ">=1.0.0 <2.0.0"}
 detect:
   files: [build.gradle, gradlew, gradle/wrapper/gradle-wrapper.jar]
 plugin: plugin.wasm
+hooks: [detect, resolve, plan]
+integration:
+  toolchains:
+    gcc:
+      requireMatch: true
+      actions: [build, test]
+      sysroot: true
+      imageArchives:
+        "wpilib/systemcore-cross-debian@sha256:490000792ed8b4cfb9cc1c3b32e18e8b51d9efbb17f67ed4509cc942cb603f51": 4979e2a3e267221dac71616ce2a7bf269abb05ec7420f0354704564fe635d397
+      archive: 7795d6e5c45b558246724177bd6f1508b711d8c333ce374128fae4d7cf2590e9
+  script: gradle/offload-frc.gradle
+  append:
+    settings.gradle: "if (!Boolean.getBoolean('offload.worker')) apply from: new File(settingsDir, 'gradle/offload-frc.gradle')"
+  defaults:
+    gradle.properties: org.gradle.caching=true
+  cache: .gradle/offload-frc/exchange
 inputs:
   offline: {type: boolean, default: "false"}
 permissions:
-  projectRead: [build.gradle, settings.gradle]
+  projectRead: [build.gradle, settings.gradle, gradle/wrapper/gradle-wrapper.properties]
   remoteNetwork: true
   artifactWrite: [dist/frc/]
-environment: &env
+environment:
+  arch: amd64
+  provides: {java: "17.0.18"}
   image: wpilib/roborio-cross-ubuntu@sha256:1057e0b4aca9bfa7aafd4d710c301a19386eb0b77db94288a6d8a51f2d627154
   env: {GRADLE_USER_HOME: /cache/gradle}
 environments:
-  "2026": *env
+  systemcore:
+    arch: amd64
+    provides: {java: "25.0.5", gcc: "14.2.0"}
+    image: wpilib/systemcore-cross-debian@sha256:490000792ed8b4cfb9cc1c3b32e18e8b51d9efbb17f67ed4509cc942cb603f51
+    env: {GRADLE_USER_HOME: /cache/gradle}
 sync:
   exclude: ["/build/", "/graphify-out/", ".gradle/", "logs/", "node_modules/", "dist/", ".vscode/", ".claude/", ".github/", ".pytest_cache/", "docs/", "tools/", ".cache/"]
 caches:
-  - {id: gradle, path: /cache/gradle, key: "2026"}
+  - {id: sdk, path: /cache/sdk, key: "{{native.GradleRIO}}"}
+  - {id: gradle, path: /cache/gradle, key: wrapper}
 actions:
   build:
+    fresh: [dist/frc/frcUserProgram, dist/frc/cache.properties]
     artifacts:
       - {from: build/offload-frc/release/frcUserProgram, to: dist/frc/frcUserProgram}
       - {from: "build/offload-frc/release/*.{so,so.[0-9]*}", to: dist/frc/libs/}
       - {from: "build/offload-frc/native-*.entry", to: dist/frc/}
-      - {from: "build/offload-frc/{cache.gradle,register.init.gradle,cache.properties,compile.entry,link.entry}", to: dist/frc/}
+      - {from: "build/offload-frc/{cache.properties,compile.entry,link.entry}", to: dist/frc/}
       - {from: "build/**/test-results/**/*.xml", to: dist/frc/tests/}
   test:
+    fresh: [dist/frc/test-cache/cache.properties]
     artifacts:
+      - {from: "build/offload-frc/test-cache/{cache.properties,native-*.entry}", to: dist/frc/test-cache/}
       - {from: "build/**/test-results/**/*.xml", to: dist/frc/tests/}
-  clean: {}
+  clean:
+    clean: [build, test]
